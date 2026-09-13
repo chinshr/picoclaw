@@ -37,39 +37,63 @@ func TestAppendSessionNote_LandsInTheRoutedSession(t *testing.T) {
 	if len(history) != 1 {
 		t.Fatalf("expected 1 history message, got %d", len(history))
 	}
-	if history[0].Role != "assistant" {
-		t.Errorf("role = %q, want assistant", history[0].Role)
+	if history[0].Role != "user" {
+		t.Errorf("role = %q, want user (a worker post is context, not the bot's own words)", history[0].Role)
+	}
+	if !strings.HasPrefix(history[0].Content, sessionNotePrefix+"library-worker") {
+		t.Errorf("content missing provenance label: %q", history[0].Content)
 	}
 	if !strings.Contains(history[0].Content, "Beebo Brinker") {
 		t.Errorf("content missing note text: %q", history[0].Content)
 	}
 }
 
-// A worker line arriving right after the agent's own reply must extend that
-// reply, not open a second consecutive assistant message — the dangling
-// assistant turn is what preceded the textual tool-call mimicry.
-func TestAppendSessionNote_MergesIntoTrailingAssistantMessage(t *testing.T) {
+// Worker lines are never stored as the assistant's own output, and never
+// merged into it. Until 2026-09-13 a note arriving after the agent's reply was
+// appended INTO that reply; unanswered visit notes piled into one assistant
+// turn ("Snapping a photo now… / Little Library visit — …" ×14) and the model
+// completed the pattern: it replayed the stack after its next "snapping a
+// photo" and invented an "an item was returned … confidence 85%" note after
+// its next check-in receipt.
+func TestAppendSessionNote_NeverExtendsTheAssistantsOwnReply(t *testing.T) {
 	al, _, _, _, cleanup := newTestAgentLoop(t)
 	defer cleanup()
 
-	receipt := "Got it — queued for check-in (#102281)."
-	if _, err := al.AppendSessionNote("telegram", "77", "worker", receipt); err != nil {
-		t.Fatalf("first note failed: %v", err)
-	}
-	workerLine := `"Beebo Brinker" by Ann Bannon is checked in. (re #102281)`
-	sessionKey, err := al.AppendSessionNote("telegram", "77", "worker", workerLine)
+	msg := bus.InboundMessage{Channel: "telegram", ChatID: "77", SenderID: "user"}
+	route, agentInst, err := al.resolveMessageRoute(msg)
 	if err != nil {
-		t.Fatalf("second note failed: %v", err)
+		t.Fatalf("resolveMessageRoute failed: %v", err)
+	}
+	sessionKey := al.allocateRouteSession(route, msg).SessionKey
+	agentInst.Sessions.AddMessage(sessionKey, "user", "Snap a photo")
+	reply := "Snapping a photo now — it'll be along in a moment."
+	agentInst.Sessions.AddMessage(sessionKey, "assistant", reply)
+
+	notes := []string{
+		"Little Library visit — no clear interaction.",
+		"Little Library visit — an item was returned.\nPossible: someone left \"unknown\" (confidence 84%).",
+	}
+	for _, n := range notes {
+		if _, err := al.AppendSessionNote("telegram", "77", "library-worker", n); err != nil {
+			t.Fatalf("note failed: %v", err)
+		}
 	}
 
-	agentInst := al.GetRegistry().GetDefaultAgent()
 	history := agentInst.Sessions.GetHistory(sessionKey)
-	if len(history) != 1 {
-		t.Fatalf("expected 1 merged assistant message, got %d", len(history))
+	if len(history) != 4 {
+		t.Fatalf("expected 4 messages (user, assistant, note, note), got %d: %+v", len(history), history)
 	}
-	if !strings.Contains(history[0].Content, receipt) ||
-		!strings.Contains(history[0].Content, "Beebo Brinker") {
-		t.Errorf("merged content missing a part: %q", history[0].Content)
+	if history[1].Content != reply {
+		t.Fatalf("assistant reply was edited: %q", history[1].Content)
+	}
+	for i, n := range notes {
+		m := history[2+i]
+		if m.Role != "user" {
+			t.Errorf("note %d role = %q, want user", i, m.Role)
+		}
+		if !strings.HasPrefix(m.Content, sessionNotePrefix) || !strings.HasSuffix(m.Content, n) {
+			t.Errorf("note %d content = %q, want label + %q", i, m.Content, n)
+		}
 	}
 }
 
@@ -135,7 +159,7 @@ func TestSessionNoteHandler_AuthAndAppend(t *testing.T) {
 
 	agentInst := al.GetRegistry().GetDefaultAgent()
 	history := agentInst.Sessions.GetHistory(sessionKey)
-	if len(history) != 1 || history[0].Content != "worker line" {
+	if len(history) != 1 || history[0].Content != sessionNoteContent("worker", "worker line") {
 		t.Fatalf("unexpected history: %+v", history)
 	}
 }

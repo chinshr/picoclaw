@@ -22,6 +22,15 @@ type sessionNoteRequest struct {
 	Text     string `json:"text"`
 }
 
+// sessionNotePrefix labels a mirrored line so the model knows a worker, not
+// the steward and not itself, wrote it. Kept short and stable: AGENTS.md
+// refers to it.
+const sessionNotePrefix = "[chat post by "
+
+func sessionNoteContent(senderID, text string) string {
+	return sessionNotePrefix + senderID + " — already delivered to the steward, do not repeat it]\n" + text
+}
+
 // contextResyncer is an optional ContextManager capability: re-reconcile a
 // session's stored context from the session JSONL, which is authoritative.
 //
@@ -33,8 +42,8 @@ type contextResyncer interface {
 }
 
 // AppendSessionNote records text in the conversation history of the session
-// that (channel, chat_id) routes to, as an assistant message, without running
-// a turn.
+// that (channel, chat_id) routes to, as a labelled user-role context message,
+// without running a turn.
 //
 // This exists because out-of-band workers (the library check-in worker) post
 // lines to the chat over the platform API directly. The user reads them as
@@ -77,20 +86,26 @@ func (al *AgentLoop) AppendSessionNote(channel, chatID, senderID, text string) (
 	}
 	allocation := al.allocateRouteSession(route, msg)
 
-	// Keep strict user/assistant alternation. A standalone trailing assistant
-	// message is a shape this session's chat template handles poorly: the very
-	// first turn after the first mirrored note landed produced textual
-	// tool-call mimicry (2026-07-27 22:59). Telegram shows the worker line as
-	// its own bubble, but bubbles from the same sender are one assistant turn.
-	history := agentInst.Sessions.GetHistory(allocation.SessionKey)
-	if n := len(history); n > 0 &&
-		history[n-1].Role == "assistant" &&
-		len(history[n-1].ToolCalls) == 0 {
-		history[n-1].Content = strings.TrimSpace(history[n-1].Content + "\n\n" + text)
-		agentInst.Sessions.SetHistory(allocation.SessionKey, history)
-	} else {
-		agentInst.Sessions.AddMessage(allocation.SessionKey, "assistant", text)
-	}
+	// Store the line as CONTEXT, never as the assistant's own words.
+	//
+	// Until 2026-09-13 every mirrored line was stored with role "assistant",
+	// and a line arriving after the agent's reply was appended INTO that reply
+	// ("keep alternation"). Nobody answers a visit note, so days of them piled
+	// into one assistant turn: "Snapping a photo now…" followed by fourteen
+	// "Little Library visit — …" lines, and "Got it — queued for check-in
+	// (#N)…" followed by "an item was returned … confidence 84%". The model
+	// then completed the pattern it had seen itself produce: after its next
+	// receipt it wrote a visit note of its own (an invented "confidence 85%"),
+	// and after "Snapping a photo now" it replayed the whole stack. Every merge
+	// also EDITED a stored message, which seahorse's bootstrap treats as a
+	// prefix mismatch and answers with a full clear-and-rebuild.
+	//
+	// A user-role message with a plain provenance label is the normal prompt
+	// shape (a trailing user message is what every turn already starts from),
+	// the model reads it as something that happened in the chat rather than
+	// something it said, and consecutive user messages are fine for the
+	// OpenAI-compatible providers this gateway talks to.
+	agentInst.Sessions.AddMessage(allocation.SessionKey, "user", sessionNoteContent(senderID, text))
 	if err := agentInst.Sessions.Save(allocation.SessionKey); err != nil {
 		logger.WarnCF("agent", "session note: save failed", map[string]any{
 			"session_key": allocation.SessionKey,
