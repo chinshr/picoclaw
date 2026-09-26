@@ -244,6 +244,61 @@ func TestSplitThinking(t *testing.T) {
 	}
 }
 
+func TestCutTextualToolCall(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"Take any book home.", "Take any book home."},
+		// The 2026-09-25 shelf leak: a db query written as a textual tool call.
+		{`[tool_use: exec, args: {"command":"library db query \"SELECT i.id AS item_id, i.title, ie.status FROM items i`, ""},
+		{`[tooluse: exec, args: {"command":"library skills inventory exec lookup-item -- --title \"The Waves\""}]`, ""},
+		// Prose before the marker is still speakable; the call is not.
+		{"One sec. [tool_use: exec, args: {\"command\":\"library db query", "One sec."},
+		{"Mixed case [TOOL_USE: readfile, args: {}]", "Mixed case"},
+		// Brackets that are not a tool-call marker stay speakable.
+		{"Ask for [any] title.", "Ask for [any] title."},
+	}
+	for _, c := range cases {
+		if got := cutTextualToolCall(c.in); got != c.want {
+			t.Fatalf("cutTextualToolCall(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// A tool call the model streams as text must never reach the voice client:
+// the 2026-09-25 shelf leak read a catalog SELECT out loud, one sentence-cut
+// fragment at a time, before the pipeline recovered it as a real call.
+func TestBeginStream_TextualToolCallNeverSpoken(t *testing.T) {
+	ch := newTestVoiceBridgeChannel(t)
+	ch.config.Streaming = config.StreamingConfig{Enabled: true, ThrottleSeconds: 0, MinGrowthChars: 1}
+	if err := ch.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer ch.Stop(context.Background())
+
+	clientConn, received, cleanup := newTestVoiceWebSocket(t)
+	defer cleanup()
+	ch.addConnForTest(&voiceConn{id: "conn-1", conn: clientConn, sessionID: "sess-1"})
+
+	streamer, err := ch.BeginStream(context.Background(), "voice_bridge:sess-1")
+	if err != nil {
+		t.Fatalf("BeginStream() error = %v", err)
+	}
+	for _, acc := range []string{
+		`[tool_use: exec, args: {"command":"library db query \"SELECT i.`,
+		`[tool_use: exec, args: {"command":"library db query \"SELECT i.id AS item_id, i.title, i.`,
+		`[tool_use: exec, args: {"command":"library db query \"SELECT i.id AS item_id, i.title, i.creator FROM items i WHERE lower(i.title) LIKE lower('%waves%')\""}]`,
+	} {
+		if err := streamer.Update(context.Background(), acc); err != nil {
+			t.Fatalf("Update(%q) error = %v", acc, err)
+		}
+		assertNoVoiceMessage(t, received)
+	}
+	// The pipeline recovers the call and finalizes with empty content.
+	if err := streamer.Finalize(context.Background(), ""); err != nil {
+		t.Fatalf("Finalize() error = %v", err)
+	}
+	assertNoVoiceMessage(t, received)
+}
+
 // Content-embedded thinking must stream out as kind:thought (dropped by the
 // bridge), never as speakable content — the 2026-07-06 CoT leak spoke twelve
 // planning lines at a shelf visitor because they arrived as plain content.

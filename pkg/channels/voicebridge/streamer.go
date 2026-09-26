@@ -106,6 +106,35 @@ func splitThinking(content string) (clean string, thinking string) {
 	return strings.TrimSpace(cleanB.String()), strings.TrimSpace(thinkB.String())
 }
 
+// Textual tool-call markers. Some models imitate the flattened
+// "[tool_use: exec, args: {...}]" shape from session history instead of making
+// a native tool call. The pipeline recovers such a response as a real tool call
+// once the stream ends (pipeline_llm.go, parseTextualToolCalls) — but by then
+// the voice streamer has already flushed it sentence by sentence, and a
+// `library db query "SELECT i.id AS item_id, i.title, …"` call is full of
+// dots, so its pieces ("title, i.", "creator, ie.", "status FROM items i LEFT
+// JOIN …") were read out at the shelf (field 2026-09-25). Nothing from the
+// marker onward is ever speakable.
+var textualToolCallMarkers = []string{"[tool_use:", "[tooluse:", "[tool_call:", "[toolcall:"}
+
+// cutTextualToolCall returns content up to the first textual tool-call marker
+// (whole content when there is none). Accumulated content grows monotonically
+// and the cut index is fixed once the marker appears, so the sentence-flush
+// watermark stays valid.
+func cutTextualToolCall(content string) string {
+	lower := strings.ToLower(content)
+	cut := -1
+	for _, m := range textualToolCallMarkers {
+		if i := strings.Index(lower, m); i >= 0 && (cut < 0 || i < cut) {
+			cut = i
+		}
+	}
+	if cut < 0 {
+		return content
+	}
+	return strings.TrimSpace(content[:cut])
+}
+
 // lastSentenceEndIndex returns the rune index of the last sentence-ending
 // character in content (counting in runes, not bytes). Returns -1 if none.
 //
@@ -191,7 +220,15 @@ func (s *voiceStreamer) updateLocked(
 		}
 	}
 
-	if strings.TrimSpace(content) == "" && s.messageID == "" && !final {
+	// A tool call the model wrote as text is not a reply; hold it (and
+	// everything after it) back from TTS. The pipeline turns it into a real
+	// call when the stream ends.
+	content = cutTextualToolCall(content)
+
+	// Nothing speakable and no message opened yet: nothing to send. That holds
+	// for a final too — a response that was entirely a held-back tool call
+	// finalizes as "" and must not open an empty utterance on the client.
+	if strings.TrimSpace(content) == "" && s.messageID == "" {
 		return nil
 	}
 
