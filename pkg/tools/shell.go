@@ -383,6 +383,23 @@ func (t *ExecTool) executeRun(ctx context.Context, args map[string]any) *ToolRes
 	return t.runSync(ctx, command, cwd)
 }
 
+// setCallerChannelEnv tells the child which channel the turn came from
+// (PICOCLAW_CHANNEL, PICOCLAW_CHAT_ID), so a script can refuse writes that are
+// wrong for that channel. library-claw's item-checkin refuses to file books from
+// voice_bridge: on 2026-09-25 a misheard title ("velvet honey" for "Red Pony")
+// was filed after the model fell through from a failed lookup to `ingest`.
+// Prompt rules alone did not stop it; the script needs to know who is calling.
+func setCallerChannelEnv(ctx context.Context, cmd *exec.Cmd) {
+	channel := strings.TrimSpace(ToolChannel(ctx))
+	if channel == "" {
+		return
+	}
+	cmd.Env = append(cmd.Environ(),
+		"PICOCLAW_CHANNEL="+channel,
+		"PICOCLAW_CHAT_ID="+strings.TrimSpace(ToolChatID(ctx)),
+	)
+}
+
 func (t *ExecTool) runSync(ctx context.Context, command, cwd string) *ToolResult {
 	// timeout == 0 means no timeout
 	var cmdCtx context.Context
@@ -403,6 +420,7 @@ func (t *ExecTool) runSync(ctx context.Context, command, cwd string) *ToolResult
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
+	setCallerChannelEnv(ctx, cmd)
 
 	prepareCommandForTermination(cmd)
 
@@ -525,6 +543,7 @@ func (t *ExecTool) runBackground(ctx context.Context, command, cwd string, ptyEn
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
+	setCallerChannelEnv(ctx, cmd)
 
 	prepareCommandForTermination(cmd)
 
