@@ -323,6 +323,35 @@ func normalizedHostname(rawURL string) string {
 	return strings.ToLower(strings.TrimSpace(parsed.Hostname()))
 }
 
+// applyCacheRoutingHeader sets xAI's sticky-routing header from the
+// prompt_cache_key option. xAI caches prompt prefixes per server, so without
+// x-grok-conv-id consecutive calls land on different servers and the cache
+// almost never hits (observed 2026-11-29: cached_tokens=128 of ~12,200 on
+// every voice turn, TTFT 5-28 s). prompt_cache_key itself is NOT sent to xAI
+// (see supportsPromptCacheKey); the header is its Chat Completions
+// equivalent. Runs before applyCustomHeaders so a configured header wins.
+// See: https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits
+func (p *Provider) applyCacheRoutingHeader(req *http.Request, options map[string]any) {
+	if !isXAIEndpoint(p.apiBase) {
+		return
+	}
+	cacheKey, ok := options["prompt_cache_key"].(string)
+	if !ok || strings.TrimSpace(cacheKey) == "" {
+		return
+	}
+	req.Header.Set("x-grok-conv-id", cacheKey)
+}
+
+// isXAIEndpoint reports whether the given API base points to xAI's API.
+func isXAIEndpoint(apiBase string) bool {
+	u, err := url.Parse(apiBase)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "api.x.ai" || strings.HasSuffix(host, ".x.ai")
+}
+
 func (p *Provider) applyCustomHeaders(req *http.Request) {
 	for k, v := range p.customHeaders {
 		if strings.TrimSpace(k) == "" {
@@ -508,6 +537,7 @@ func (p *Provider) Chat(
 	if p.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+p.apiKey)
 	}
+	p.applyCacheRoutingHeader(req, options)
 	p.applyCustomHeaders(req)
 
 	resp, err := p.httpClient.Do(req)
@@ -595,6 +625,7 @@ func (p *Provider) ChatStreamEvents(
 	if p.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+p.apiKey)
 	}
+	p.applyCacheRoutingHeader(req, options)
 	p.applyCustomHeaders(req)
 
 	// Use a client without Timeout for streaming — the http.Client.Timeout covers
