@@ -34,6 +34,7 @@ const (
 	PayloadKeyPlaceholder = "placeholder"
 	PayloadKeyToolCalls   = "tool_calls"
 	PayloadKeyModelName   = "model_name"
+	PayloadKeyUsage       = "usage"
 
 	// Speculative-turn payload keys (on message.send and turn.commit/abort).
 	// The Raw-metadata keys carrying speculation state into the agent pipeline
